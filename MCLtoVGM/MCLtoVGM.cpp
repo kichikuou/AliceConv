@@ -2,6 +2,8 @@
 #include <iostream>
 #include <fstream>
 #include <algorithm>
+#include <string>
+#include <cmath>
 
 #include "VGM.hpp"
 
@@ -49,7 +51,7 @@ struct NOTE {
 	unsigned __int8 CH;
 
 
-	bool operator < (const struct NOTE& out) {
+	bool operator < (const struct NOTE& out) const {
 		if (this->time_abs < out.time_abs) {
 			return true;
 		}
@@ -72,50 +74,157 @@ struct NOTE {
 };
 
 constexpr size_t MSX_VSYNC_NTSC = 60;  // Hz
-constexpr size_t WAIT_BASE = VGM_CLOCK / MSX_VSYNC_NTSC; // must be 735
+constexpr double MCL_TICK_MS = 1000.0 / MSX_VSYNC_NTSC;
+constexpr uint8_t MAKO_TEMPO = static_cast<uint8_t>(545455.0 / (480.0 * MCL_TICK_MS) + 0.5);
 
-class VGMdata_YM2149 : public VGM_YM2149 {
-public:
-	VGMdata_YM2149(void)
-	{
-		this->vgm_header.lngHzAY8910 = 3579545; // doubled 1789772.5Hz
+// MSX PSG Frequency Table (Octave 1)
+// f_clock = 1,789,772.5 Hz
+// TonePeriod = round(f_clock / (16 * Frequency))
+const uint16_t psg_freq_table[12] = {
+	0x0D5D, 0x0C9C, 0x0BE7, 0x0B3C, 0x0A9B, 0x0A02,
+	0x0973, 0x08EB, 0x086B, 0x07F2, 0x0780, 0x0714,
+};
+
+void get_note_octave(uint16_t period, int& octave, int& note, int& detune) {
+	if (period == 0) {
+		octave = 0; note = 0; detune = 0; return;
+	}
+	octave = 0;
+	while (octave < 7 && (psg_freq_table[0] >> (octave + 1)) > period) {
+		octave++;
 	}
 
-	void make_init(void) {
-		this->Tone_set(0, 0);
-		this->Tone_set(1, 0);
-		this->Tone_set(2, 0);
-		this->Volume(0, 0);
-		this->Volume(1, 0);
-		this->Volume(2, 0);
-		this->Mixer(0277);
-
-		this->Mixer(0270);
-
-		this->vgm_loop_pos = this->vgm_body.size();
-	}
-
-	void convert(std::vector<struct NOTE>& in)
-	{
-		size_t time_prev = 0;
-		for (const auto& i : in) {
-			size_t wait = i.time_abs - time_prev;
-			if (wait) {
-				wait *= WAIT_BASE;
-
-				time_prev = i.time_abs;
-				this->time_prev_VGM_abs += wait;
-				this->make_wait(wait);
-			}
-
-			if (i.TP.A == 0xFFFF) {
-				break;
-			}
-
-			this->Volume(i.CH, i.volume);
-			this->Tone_set(i.CH, i.TP);
+	int best_note = 1;
+	int min_diff = 1000000;
+	for (int n = 1; n <= 12; n++) {
+		int p = psg_freq_table[n - 1] >> octave;
+		int diff = abs((int)p - (int)period);
+		if (diff < min_diff) {
+			min_diff = diff;
+			best_note = n;
 		}
-		this->finish();
+	}
+	note = best_note;
+	int blk_fnum = psg_freq_table[note - 1] >> octave;
+	detune = ((int)blk_fnum - (int)period) * 4;
+	if (detune > 127) detune = 127;
+	if (detune < -128) detune = -128;
+}
+
+class MakoData {
+public:
+	std::vector<uint8_t> body;
+
+	MakoData() {
+		body.assign(0x34 + sizeof(SSG_emulation), 0);
+		body[0] = 0x34; // chiptune_addr = 0x34 (52)
+		body[1] = 0x00;
+		body[2] = 0x00;
+		body[3] = 0x01; // ver = 1
+		memcpy(body.data() + 0x34, &SSG_emulation, sizeof(SSG_emulation));
+	}
+
+	void write_note(uint8_t note, uint32_t length) {
+		if (length == 0) return;
+		while (length > 0xffff) {
+			body.push_back(note + 13);
+			body.push_back(0xff);
+			body.push_back(0xff);
+			length -= 0xffff;
+		}
+		if (length > 255) {
+			body.push_back(note + 13);
+			body.push_back(length & 0xff);
+			body.push_back((length >> 8) & 0xff);
+		}
+		else {
+			body.push_back(note);
+			body.push_back((uint8_t)length);
+		}
+	}
+
+	void convert(std::vector<struct NOTE> ch_events[3]) {
+		for (int i = 0; i < 3; i++) {
+			int mako_ch = i + 3;
+
+			uint16_t part_list_offset = (uint16_t)body.size();
+			body.push_back(0); body.push_back(0); // placeholder for block_offset
+			body.push_back(0x00); body.push_back(0xff); // loop to block 0
+
+			uint16_t h_off = 4 + mako_ch * 4;
+			body[h_off] = part_list_offset & 0xff;
+			body[h_off + 1] = (part_list_offset >> 8) & 0xff;
+
+			uint16_t block_data_offset = (uint16_t)body.size();
+			body[part_list_offset] = block_data_offset & 0xff;
+			body[part_list_offset + 1] = (block_data_offset >> 8) & 0xff;
+
+			// Set Tempo at the start of the first part
+			if (i == 0) {
+				body.push_back(0xf4);
+				body.push_back(MAKO_TEMPO);
+			}
+
+			// Force Q8 (Full Gate Time)
+			body.push_back(0xf2);
+			body.push_back(7);
+
+			int last_note = 0;
+			uint8_t last_vol = 0xff;
+			int last_octave = -1;
+			int last_detune = 0x7fff;
+			size_t time_param_changed = 0;
+
+			for (const auto& n : ch_events[i]) {
+				int octave, note, detune;
+				get_note_octave(n.TP.A, octave, note, detune);
+
+				if (n.volume != last_vol || octave != last_octave || detune != last_detune || note != last_note) {
+					size_t duration = n.time_abs - time_param_changed;
+					if (duration > 0) {
+						write_note((uint8_t)last_note, (uint32_t)duration);
+					}
+					time_param_changed = n.time_abs;
+
+					if (n.TP.A == 0xFFFF) break;
+
+					// Update Volume
+					if (n.volume != last_vol) {
+						body.push_back(0xf9);
+						body.push_back(n.volume << 3);
+						last_vol = n.volume;
+					}
+
+					// Update TP -> Octave, Note, Detune
+					if (octave != last_octave) {
+						body.push_back(0xf0);
+						body.push_back((uint8_t)octave);
+						last_octave = octave;
+					}
+					if (detune != last_detune) {
+						body.push_back(0xfc);
+						body.push_back((uint8_t)detune);
+						last_detune = detune;
+					}
+					last_note = note;
+				}
+			}
+			body.push_back(0xff); // Next Block
+		}
+	}
+
+	size_t out(const wchar_t* filename) {
+		std::wstring outname(filename);
+		size_t pos = outname.find_last_of(L'.');
+		if (pos != std::wstring::npos) {
+			outname = outname.substr(0, pos);
+		}
+		outname += L".m";
+		std::ofstream outfile(outname, std::ios::binary);
+		if (!outfile) return 0;
+		outfile.write((const char*)body.data(), body.size());
+		outfile.close();
+		return body.size();
 	}
 };
 
@@ -151,7 +260,7 @@ int wmain(int argc, wchar_t** argv)
 		}
 		std::wcout << L"File " << *argv << L" size " << in->Load_Address_End - in->Load_Address_Start + 1 + 7 << L" bytes." << std::endl;
 
-		std::vector<struct NOTE> Events;
+		std::vector<struct NOTE> ChEvents[CHs];
 		struct Event_Chain* Ch[CHs];
 		Ch[0] = (struct Event_Chain*)in->body;
 		Ch[1] = (struct Event_Chain*)((__int8*)(Ch[0] + 1) + Ch[0]->len);
@@ -203,7 +312,7 @@ int wmain(int argc, wchar_t** argv)
 							std::wcout << L"not yet implement." << std::endl;
 						}
 					}
-					Events.push_back(n);
+					ChEvents[i].push_back(n);
 
 					Chlen -= sizeof(struct LEN_TIME);
 					Chlen -= lw->len;
@@ -216,7 +325,7 @@ int wmain(int argc, wchar_t** argv)
 				n.TP.A = 0;
 				n.volume = 0;
 				n.time_abs = time_total_Ch[i];
-				Events.push_back(n);
+				ChEvents[i].push_back(n);
 
 			}
 			if (!Ch[0]->key && !Ch[1]->key && !Ch[2]->key) {
@@ -231,13 +340,21 @@ int wmain(int argc, wchar_t** argv)
 			}
 		}
 
-		std::sort(Events.begin(), Events.end());
+		for (int i = 0; i < CHs; i++) {
+			struct NOTE n;
+			n.counter = Counter++;
+			n.CH = i;
+			n.TP.A = 0xFFFF;
+			n.volume = 0;
+			n.time_abs = time_total;
+			ChEvents[i].push_back(n);
+			std::sort(ChEvents[i].begin(), ChEvents[i].end());
+		}
 
-		class VGMdata_YM2149 v;
-		v.make_init();
-		v.convert(Events);
+		MakoData v;
+		v.convert(ChEvents);
 
-		inbuf.empty();
+		inbuf.clear();
 
 		size_t outsize = v.out(*argv);
 		if (outsize == 0) {
